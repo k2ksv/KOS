@@ -1,0 +1,1 @@
+/usr/bin/c++ -Wl,--dependency-file=CMakeFiles/infer.dir/link.d CMakeFiles/infer.dir/src/main.cpp.o -o infer

@@ -1,0 +1,5 @@
+{
+  "model": "lin-reg-v1",
+  "weights": [0.5, 1.2, -0.3],
+  "bias": 1.0
+}
