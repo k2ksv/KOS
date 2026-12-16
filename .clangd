@@ -1,0 +1,8 @@
+# Project clangd config. compile_commands.json is produced by CMake (build/), see <leader>mc in Neovim.
+CompileFlags:
+  Add: [-Wall, -Wextra]
+Diagnostics:
+  UnusedIncludes: Strict
+  ClangTidy:
+    Add: [bugprone-*, performance-*, modernize-use-nullptr, modernize-use-override]
+    Remove: [bugprone-easily-swappable-parameters]

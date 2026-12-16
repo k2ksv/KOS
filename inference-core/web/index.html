@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KOS Inference</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 14px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+      background: #000;
+      color: #b7ffb7;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #000; }
+    main { width: min(100% - 24px, 76ch); margin: 20px auto; }
+    h1, h2 { margin: 0; font: inherit; }
+    h1 { margin-bottom: 12px; }
+    h2 { margin: 18px 0 4px; }
+    p, pre { margin: 4px 0; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .dim { color: #789878; }
+
+    textarea {
+      display: block;
+      width: 100%;
+      min-height: 170px;
+      padding: 8px;
+      border: 1px solid #335033;
+      border-radius: 0;
+      background: #000;
+      color: #b7ffb7;
+      font: inherit;
+      resize: vertical;
+    }
+
+    button {
+      margin-top: 6px;
+      padding: 4px 8px;
+      border: 1px solid #335033;
+      border-radius: 0;
+      background: #000;
+      color: #b7ffb7;
+      font: inherit;
+      cursor: pointer;
+    }
+
+    button:disabled { cursor: not-allowed; color: #526852; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>KOS / distributed inference prototype</h1>
+    <pre id="coordinator-status">coordinator: checking...</pre>
+    <pre id="worker-list">workers: checking...</pre>
+
+    <h2>input JSON (three features per row)</h2>
+    <form id="job-form">
+      <label class="dim" for="inputs">lin-reg-v1</label>
+      <textarea id="inputs" spellcheck="false">[
+  [2.5, 3.1, 4.0],
+  [1.0, 2.0, 3.0],
+  [4.0, 1.5, 2.0],
+  [0.0, 0.0, 0.0],
+  [3.0, 2.0, 1.0],
+  [5.0, 4.0, 3.0],
+  [1.25, 2.5, 5.0],
+  [6.0, 1.0, 2.0]
+]</textarea>
+      <button id="submit-button" type="submit" disabled>&gt; run</button>
+    </form>
+    <pre id="message" aria-live="polite">$ waiting for workers</pre>
+    <pre id="job-results" aria-live="polite"></pre>
+  </main>
+  <script>
+    const coordinatorStatus = document.querySelector("#coordinator-status");
+    const workerList = document.querySelector("#worker-list");
+    const form = document.querySelector("#job-form");
+    const inputs = document.querySelector("#inputs");
+    const submitButton = document.querySelector("#submit-button");
+    const message = document.querySelector("#message");
+    const jobResults = document.querySelector("#job-results");
+    let jobInProgress = false;
+    let matchingWorkerCount = 0;
+
+    async function refreshStatus() {
+      try {
+        const response = await fetch("/api/status");
+        if (!response.ok) throw new Error("status request failed");
+        const status = await response.json();
+        const matchingWorkers = status.workers.filter(
+          (worker) => worker.model_id === "lin-reg-v1"
+        );
+        matchingWorkerCount = matchingWorkers.length;
+        coordinatorStatus.textContent =
+          `coordinator: ${status.status} | tcp 127.0.0.1:${status.tcp_port}` +
+          ` | workers ${matchingWorkers.length} | queued ${status.queued_tasks}`;
+        workerList.textContent = status.workers.length === 0
+          ? "workers: none"
+          : "workers:\n" + status.workers.map((worker) =>
+              `  ${worker.node_id} ${worker.model_id} ${worker.status}`
+            ).join("\n");
+        submitButton.disabled = jobInProgress || matchingWorkers.length === 0;
+        if (matchingWorkers.length > 0 &&
+            message.textContent === "$ waiting for workers") {
+          message.textContent = "$ ready";
+        }
+      } catch {
+        matchingWorkerCount = 0;
+        coordinatorStatus.textContent = "coordinator: unavailable";
+        submitButton.disabled = true;
+      }
+    }
+
+    function renderJob(job) {
+      const rows = job.items.map((item) => {
+        const input = `[${item.features.join(", ")}]`;
+        if (item.status === "completed") {
+          return `${item.index} ${input} -> ${Number(item.prediction).toFixed(4)} ${item.worker_id}`;
+        }
+        if (item.status === "failed") {
+          return `${item.index} ${input} -> error: ${item.error}`;
+        }
+        return `${item.index} ${input} -> ${item.status}`;
+      });
+      jobResults.textContent =
+        `${job.job_id} ${job.status} ${job.finished}/${job.total}\n` +
+        rows.join("\n");
+    }
+
+    async function watchJob(jobId) {
+      while (true) {
+        const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const job = await response.json();
+        if (!response.ok) throw new Error(job.error || "job status failed");
+        renderJob(job);
+        if (job.status === "completed" || job.status === "failed") {
+          message.textContent = job.status === "completed" ? "$ done" : "$ errors";
+          return;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 200));
+      }
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      jobInProgress = true;
+      submitButton.disabled = true;
+      jobResults.textContent = "";
+      try {
+        const inputRows = JSON.parse(inputs.value);
+        const response = await fetch("/api/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_id: "lin-reg-v1", inputs: inputRows })
+        });
+        const job = await response.json();
+        if (!response.ok) throw new Error(job.error || "job submission failed");
+        message.textContent = `$ submitted ${job.job_id}`;
+        await watchJob(job.job_id);
+      } catch (error) {
+        message.textContent = `$ error: ${error.message}`;
+      } finally {
+        jobInProgress = false;
+        submitButton.disabled = matchingWorkerCount === 0;
+      }
+    });
+
+    refreshStatus();
+    window.setInterval(refreshStatus, 1000);
+  </script>
+</body>
+</html>

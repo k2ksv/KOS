@@ -1,4 +1,6 @@
 #include "kos/framing.hpp"
+#include "kos/inference.hpp"
+#include "kos/inference_worker.hpp"
 #include "kos/node_client.hpp"
 #include "kos/node_server.hpp"
 #include "kos/protocol.hpp"
@@ -7,13 +9,16 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -153,6 +158,20 @@ void test_framing_rejects_oversized_and_truncated_frames() {
     }
 }
 
+void test_linear_model_inference_and_validation() {
+    const auto model = kos::load_linear_model(KOS_TEST_MODEL_PATH);
+    CHECK(model.id == "lin-reg-v1");
+    CHECK(std::abs(kos::infer(model, {2.5, 3.1, 4.0}) - 4.77) < 1e-10);
+
+    bool rejected_wrong_shape = false;
+    try {
+        static_cast<void>(kos::infer(model, {1.0, 2.0}));
+    } catch (const std::invalid_argument&) {
+        rejected_wrong_shape = true;
+    }
+    CHECK(rejected_wrong_shape);
+}
+
 void test_server_handles_multiple_clients_and_reconnects() {
     kos::NodeServer server("127.0.0.1", 0, "test-server");
     server.start();
@@ -201,6 +220,166 @@ void test_server_handles_multiple_clients_and_reconnects() {
     server.stop();
 }
 
+void test_coordinator_distributes_and_aggregates_inference() {
+    kos::NodeServer coordinator("127.0.0.1", 0, "test-coordinator");
+    coordinator.start();
+    const auto model = kos::load_linear_model(KOS_TEST_MODEL_PATH);
+
+    std::exception_ptr first_worker_error;
+    std::exception_ptr second_worker_error;
+    kos::InferenceWorkerOptions first_options{
+        .host = "127.0.0.1",
+        .port = coordinator.port(),
+        .node_id = "inference-worker-a",
+        .model_path = KOS_TEST_MODEL_PATH,
+        .poll_interval = std::chrono::milliseconds(20),
+    };
+    auto second_options = first_options;
+    second_options.node_id = "inference-worker-b";
+    std::jthread first_worker([&](std::stop_token stop_token) {
+        try {
+            kos::run_inference_worker(first_options, stop_token);
+        } catch (...) {
+            first_worker_error = std::current_exception();
+        }
+    });
+    std::jthread second_worker([&](std::stop_token stop_token) {
+        try {
+            kos::run_inference_worker(second_options, stop_token);
+        } catch (...) {
+            second_worker_error = std::current_exception();
+        }
+    });
+
+    const auto worker_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (coordinator.status()["worker_count"] != 2 &&
+           std::chrono::steady_clock::now() < worker_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(coordinator.status()["worker_count"] == 2);
+
+    const std::vector<std::vector<double>> inputs{
+        {2.5, 3.1, 4.0}, {1.0, 2.0, 3.0}, {4.0, 1.5, 2.0},
+        {0.0, 0.0, 0.0}, {3.0, 2.0, 1.0}, {5.0, 4.0, 3.0},
+    };
+    const auto submitted = coordinator.submit_inference_job(model.id, inputs);
+    const auto job_id = submitted["job_id"].get<std::string>();
+    auto job = submitted;
+    const auto job_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (job["status"] != "completed" &&
+           job["status"] != "failed" &&
+           std::chrono::steady_clock::now() < job_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        job = coordinator.inference_job_status(job_id);
+    }
+
+    const auto invalid_job =
+        coordinator.submit_inference_job(model.id, {{1.0, 2.0}});
+    const auto invalid_job_id =
+        invalid_job["job_id"].get<std::string>();
+    auto invalid_result = invalid_job;
+    const auto invalid_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (invalid_result["status"] != "failed" &&
+           std::chrono::steady_clock::now() < invalid_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        invalid_result = coordinator.inference_job_status(invalid_job_id);
+    }
+
+    first_worker.request_stop();
+    second_worker.request_stop();
+    first_worker.join();
+    second_worker.join();
+    coordinator.stop();
+
+    if (first_worker_error) {
+        std::rethrow_exception(first_worker_error);
+    }
+    if (second_worker_error) {
+        std::rethrow_exception(second_worker_error);
+    }
+    CHECK(job["status"] == "completed");
+    CHECK(job["items"].size() == inputs.size());
+    std::vector<std::string> workers_used;
+    for (std::size_t index = 0; index < inputs.size(); ++index) {
+        const auto& item = job["items"][index];
+        CHECK(item["status"] == "completed");
+        CHECK(std::abs(item["prediction"].get<double>() -
+                       kos::infer(model, inputs[index])) < 1e-10);
+        const auto worker_id = item["worker_id"].get<std::string>();
+        if (std::find(workers_used.begin(), workers_used.end(), worker_id) ==
+            workers_used.end()) {
+            workers_used.push_back(worker_id);
+        }
+    }
+    CHECK(workers_used.size() == 2);
+    CHECK(invalid_result["status"] == "failed");
+    CHECK(invalid_result["items"][0]["error"].is_string());
+}
+
+void test_coordinator_requeues_work_after_worker_disconnect() {
+    kos::NodeServer coordinator("127.0.0.1", 0, "test-coordinator");
+    coordinator.start();
+    const auto submitted = coordinator.submit_inference_job(
+        "lin-reg-v1", {{2.5, 3.1, 4.0}});
+    const auto job_id = submitted["job_id"].get<std::string>();
+
+    Socket interrupted_worker(
+        kos::connect_tcp("127.0.0.1", coordinator.port()));
+    auto hello = kos::make_message("hello", "interrupted-worker");
+    hello["role"] = "worker";
+    hello["model_id"] = "lin-reg-v1";
+    kos::send_frame(interrupted_worker.descriptor, hello);
+    const auto hello_ack = kos::receive_frame(interrupted_worker.descriptor);
+    CHECK(hello_ack.has_value());
+    CHECK((*hello_ack)["type"] == "hello_ack");
+    kos::send_frame(interrupted_worker.descriptor,
+                    kos::make_message("request_task", "interrupted-worker"));
+    const auto task = kos::receive_frame(interrupted_worker.descriptor);
+    CHECK(task.has_value());
+    CHECK((*task)["type"] == "infer_task");
+    CHECK((*task)["job_id"] == job_id);
+    ::close(interrupted_worker.descriptor);
+    interrupted_worker.descriptor = -1;
+
+    std::exception_ptr recovery_worker_error;
+    kos::InferenceWorkerOptions options{
+        .host = "127.0.0.1",
+        .port = coordinator.port(),
+        .node_id = "recovery-worker",
+        .model_path = KOS_TEST_MODEL_PATH,
+        .poll_interval = std::chrono::milliseconds(20),
+    };
+    std::jthread recovery_worker([&](std::stop_token stop_token) {
+        try {
+            kos::run_inference_worker(options, stop_token);
+        } catch (...) {
+            recovery_worker_error = std::current_exception();
+        }
+    });
+
+    auto job = submitted;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (job["status"] != "completed" &&
+           job["status"] != "failed" &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        job = coordinator.inference_job_status(job_id);
+    }
+    recovery_worker.request_stop();
+    recovery_worker.join();
+    coordinator.stop();
+
+    if (recovery_worker_error) {
+        std::rethrow_exception(recovery_worker_error);
+    }
+    CHECK(job["status"] == "completed");
+    CHECK(job["items"][0]["worker_id"] == "recovery-worker");
+}
+
 void test_client_reconnects_after_server_restart() {
     kos::NodeServer first_server("127.0.0.1", 0, "test-server");
     first_server.start();
@@ -244,8 +423,14 @@ int main() {
          test_framing_handles_partial_and_consecutive_messages},
         {"framing rejects invalid frames",
          test_framing_rejects_oversized_and_truncated_frames},
+        {"linear model inference and validation",
+         test_linear_model_inference_and_validation},
         {"server multi-client and reconnect",
          test_server_handles_multiple_clients_and_reconnects},
+        {"coordinator distributes and aggregates inference",
+         test_coordinator_distributes_and_aggregates_inference},
+        {"coordinator requeues a task after worker disconnect",
+         test_coordinator_requeues_work_after_worker_disconnect},
         {"client reconnects after server restart",
          test_client_reconnects_after_server_restart},
     };

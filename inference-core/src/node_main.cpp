@@ -1,3 +1,4 @@
+#include "kos/inference_worker.hpp"
 #include "kos/node_client.hpp"
 #include "kos/node_server.hpp"
 
@@ -49,6 +50,8 @@ void print_usage(const char* executable) {
         << " server <bind-address> <port> <node-id>\n"
         << "  " << executable
         << " client <host> <port> <node-id> [heartbeat-count]\n";
+    std::cerr << "  " << executable
+              << " worker <coordinator-host> <port> <node-id> <model-path>\n";
 }
 
 }  // namespace
@@ -89,6 +92,17 @@ int main(int argc, char** argv) {
                 options.heartbeat_count = parse_count(argv[5]);
             }
             kos::run_node_client(options);
+            return 0;
+        }
+
+        if (command == "worker" && argc == 6) {
+            kos::InferenceWorkerOptions options{
+                .host = argv[2],
+                .port = parse_port(argv[3]),
+                .node_id = argv[4],
+                .model_path = argv[5],
+            };
+            kos::run_inference_worker(options);
             return 0;
         }
 

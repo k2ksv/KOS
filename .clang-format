@@ -1,0 +1,6 @@
+# Used by format-on-save (clangd) and <leader>cf. Edit to match the style you want for the project.
+BasedOnStyle: LLVM
+Standard: c++17
+IndentWidth: 4
+AccessModifierOffset: -4
+ColumnLimit: 100
