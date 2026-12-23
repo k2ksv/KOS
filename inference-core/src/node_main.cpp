@@ -1,4 +1,5 @@
 #include "kos/inference_worker.hpp"
+#include "kos/node_agent.hpp"
 #include "kos/node_client.hpp"
 #include "kos/node_server.hpp"
 
@@ -7,11 +8,14 @@
 #include <csignal>
 #include <cstdint>
 #include <iostream>
+#include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <atomic>
 
 namespace {
 
@@ -43,6 +47,14 @@ std::uint64_t parse_count(std::string_view value) {
     return parsed;
 }
 
+std::chrono::milliseconds parse_interval(std::string_view value) {
+    const auto seconds = parse_count(value);
+    if (seconds > 3600) {
+        throw std::invalid_argument("heartbeat interval must not exceed 3600 seconds");
+    }
+    return std::chrono::seconds(seconds);
+}
+
 void print_usage(const char* executable) {
     std::cerr
         << "Usage:\n"
@@ -50,6 +62,9 @@ void print_usage(const char* executable) {
         << " server <bind-address> <port> <node-id>\n"
         << "  " << executable
         << " client <host> <port> <node-id> [heartbeat-count]\n";
+    std::cerr << "  " << executable
+              << " agent <coordinator-address> <node-id> "
+                 "[heartbeat-interval-seconds] [heartbeat-count]\n";
     std::cerr << "  " << executable
               << " worker <coordinator-host> <port> <node-id> <model-path>\n";
 }
@@ -64,6 +79,49 @@ int main(int argc, char** argv) {
         }
 
         const std::string_view command(argv[1]);
+        if (command == "agent" && argc >= 4 && argc <= 6) {
+            kos::NodeAgentOptions options{
+                .coordinator_address = argv[2],
+                .node_id = argv[3],
+                .heartbeat_interval = std::chrono::seconds(5),
+                .heartbeat_count = std::nullopt,
+            };
+            if (argc >= 5) {
+                options.heartbeat_interval = parse_interval(argv[4]);
+            }
+            if (argc == 6) {
+                options.heartbeat_count = parse_count(argv[5]);
+            }
+            if (options.heartbeat_count) {
+                kos::run_node_agent(options);
+                return 0;
+            }
+
+            stop_requested = 0;
+            std::stop_source stop_source;
+            std::atomic<bool> finished{false};
+            std::exception_ptr agent_error;
+            std::jthread agent([&] {
+                try {
+                    kos::run_node_agent(options, stop_source.get_token());
+                } catch (...) {
+                    agent_error = std::current_exception();
+                }
+                finished.store(true);
+            });
+            std::signal(SIGINT, handle_signal);
+            std::signal(SIGTERM, handle_signal);
+            while (stop_requested == 0 && !finished.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            stop_source.request_stop();
+            agent.join();
+            if (agent_error) {
+                std::rethrow_exception(agent_error);
+            }
+            return 0;
+        }
+
         if (command == "server" && argc == 5) {
             const auto port = parse_port(argv[3]);
             kos::NodeServer server(argv[2], port, argv[4]);

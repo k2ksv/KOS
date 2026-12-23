@@ -1,11 +1,15 @@
 #include "kos/framing.hpp"
 #include "kos/inference.hpp"
 #include "kos/inference_worker.hpp"
+#include "kos/node_agent.hpp"
+#include "kos/node_hardware.hpp"
 #include "kos/node_client.hpp"
 #include "kos/node_server.hpp"
 #include "kos/protocol.hpp"
+#include "node.grpc.pb.h"
 
 #include <arpa/inet.h>
+#include <grpcpp/grpcpp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -17,6 +21,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -65,6 +70,50 @@ public:
     Socket& operator=(Socket&&) = delete;
 
     int descriptor;
+};
+
+class FakeNodeRegistry final
+    : public kos::node::v1::NodeRegistry::Service {
+public:
+    grpc::Status RegisterNode(
+        grpc::ServerContext*,
+        const kos::node::v1::RegisterNodeRequest* request,
+        kos::node::v1::RegisterNodeResponse* response) override {
+        std::lock_guard lock(mutex);
+        ++registration_attempts;
+        if (fail_first_registration && registration_attempts == 1) {
+            return {grpc::StatusCode::UNAVAILABLE, "try again"};
+        }
+        registration = *request;
+        response->set_node_id(request->node_id());
+        response->set_status("ONLINE");
+        response->set_registered_at_epoch_millis(1234);
+        return grpc::Status::OK;
+    }
+
+    grpc::Status Heartbeat(
+        grpc::ServerContext*,
+        const kos::node::v1::HeartbeatRequest* request,
+        kos::node::v1::HeartbeatResponse* response) override {
+        std::lock_guard lock(mutex);
+        ++heartbeat_attempts;
+        if (fail_first_heartbeat && heartbeat_attempts == 1) {
+            return {grpc::StatusCode::UNAVAILABLE, "try again"};
+        }
+        heartbeat = *request;
+        response->set_node_id(request->node_id());
+        response->set_status("ONLINE");
+        response->set_last_heartbeat_epoch_millis(1234);
+        return grpc::Status::OK;
+    }
+
+    std::mutex mutex;
+    bool fail_first_registration{false};
+    bool fail_first_heartbeat{false};
+    std::uint32_t registration_attempts{0};
+    std::uint32_t heartbeat_attempts{0};
+    kos::node::v1::RegisterNodeRequest registration;
+    kos::node::v1::HeartbeatRequest heartbeat;
 };
 
 #define CHECK(condition)                                                     \
@@ -170,6 +219,41 @@ void test_linear_model_inference_and_validation() {
         rejected_wrong_shape = true;
     }
     CHECK(rejected_wrong_shape);
+}
+
+void test_node_agent_registers_inventory_and_sends_heartbeat() {
+    FakeNodeRegistry registry;
+    registry.fail_first_registration = true;
+    registry.fail_first_heartbeat = true;
+    int port = 0;
+    grpc::ServerBuilder builder;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(),
+                             &port);
+    builder.RegisterService(&registry);
+    auto server = builder.BuildAndStart();
+    CHECK(server != nullptr);
+    CHECK(port != 0);
+
+    kos::run_node_agent({
+        .coordinator_address = "127.0.0.1:" + std::to_string(port),
+        .node_id = "node-agent-test",
+        .heartbeat_interval = std::chrono::milliseconds(10),
+        .heartbeat_count = 1,
+    });
+    server->Shutdown();
+
+    const auto hardware = kos::detect_node_hardware();
+    std::lock_guard lock(registry.mutex);
+    CHECK(registry.registration.node_id() == "node-agent-test");
+    CHECK(registry.registration_attempts == 2);
+    CHECK(registry.registration.hostname() == hardware.hostname);
+    CHECK(registry.registration.os_name() == hardware.os_name);
+    CHECK(registry.registration.cpu_cores() == hardware.cpu_cores);
+    CHECK(registry.registration.memory_bytes() == hardware.memory_bytes);
+    CHECK(registry.heartbeat.node_id() == "node-agent-test");
+    CHECK(registry.heartbeat_attempts == 2);
+    CHECK(registry.heartbeat.sequence() == 1);
+    CHECK(registry.heartbeat.available());
 }
 
 void test_server_handles_multiple_clients_and_reconnects() {
@@ -425,6 +509,8 @@ int main() {
          test_framing_rejects_oversized_and_truncated_frames},
         {"linear model inference and validation",
          test_linear_model_inference_and_validation},
+        {"node agent registration and heartbeat",
+         test_node_agent_registers_inventory_and_sends_heartbeat},
         {"server multi-client and reconnect",
          test_server_handles_multiple_clients_and_reconnects},
         {"coordinator distributes and aggregates inference",
