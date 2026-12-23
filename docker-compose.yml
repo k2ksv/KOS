@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: kos-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${KOS_DATABASE_NAME:-kos}
+      POSTGRES_USER: ${KOS_DATABASE_USER:-kos}
+      POSTGRES_PASSWORD: ${KOS_DATABASE_PASSWORD:-kos-dev-password}
+    ports:
+      - "127.0.0.1:${KOS_DATABASE_PORT:-5432}:5432"
+    volumes:
+      - kos_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  kos_postgres_data:

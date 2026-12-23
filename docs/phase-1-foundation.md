@@ -49,8 +49,27 @@ The server accepts up to 64 concurrent client connections. Socket operations
 have a five-second timeout. Clients and workers retry transport failures with
 exponential backoff capped at two seconds and repeat the handshake after
 reconnecting. A disconnected worker's unfinished row is returned to the
-in-memory queue. Jobs and results are not persisted across coordinator
-restarts.
+in-memory queue. Jobs and inference results are not persisted across
+coordinator restarts.
+
+## Distributed Node Registration v0.1.0
+
+The separate Coordinator service implements the first persisted control-plane
+slice:
+
+- Shared Protocol Buffers/gRPC methods register node identity and hardware
+  inventory and accept periodic heartbeats.
+- The Spring Boot Coordinator stores node state in PostgreSQL using Flyway
+  migrations and exposes read-only HTTP inventory endpoints.
+- A C++ Node Agent detects host, OS, CPU, memory, and available NVIDIA GPU
+  details. It retries transient registration and heartbeat transport failures
+  with exponential backoff capped at two seconds.
+- Nodes are marked offline when heartbeats exceed the configured timeout.
+
+The v0.1.0 agent/control-plane path is distinct from the original TCP
+inference-demo coordinator. It does not persist inference jobs, schedule
+inference, authenticate nodes, or provide encrypted transport. Default
+listeners bind to loopback; do not expose them to untrusted networks.
 
 The browser API accepts batches of 1-64 rows, with 1-64 numeric features per
 row. The included `lin-reg-v1` model expects three features. Worker polling
@@ -73,7 +92,9 @@ contract; it is not a load or production reliability benchmark.
   frameworks beyond the included linear-regression example.
 - Exactly-once execution, production scheduling, autoscaling, or service
   discovery.
-- Asynchronous I/O, gRPC/Protobuf evaluation, and production deployment.
+- Integration of the v0.1.0 PostgreSQL registry with the TCP inference-demo
+  coordinator.
+- Production deployment, node authentication, and TLS/mTLS.
 - A performance benchmark harness; current tests validate behavior, not
   throughput, latency, or speedup.
 - Validation at 1,000 nodes or commercially viable operation.

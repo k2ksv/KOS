@@ -1,0 +1,22 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:kos-test;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: create-drop
+  flyway:
+    enabled: false
+  main:
+    allow-bean-definition-overriding: true
+
+kos:
+  grpc:
+    host: 127.0.0.1
+    port: 0
+  node:
+    heartbeat-timeout: 30s
+    sweep-interval: 60000
